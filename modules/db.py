@@ -261,8 +261,10 @@ async def connect():
             "scroll_smooth_speed":         f'REAL    DEFAULT 8.0',
             "select_executable_after_add": f'INTEGER DEFAULT {int(False)}',
             "show_remove_btn":             f'INTEGER DEFAULT {int(False)}',
-# FC: Cycle images
-            "slideshow_start_playing":     f'INTEGER DEFAULT {int(False)}',
+# FC: Single click folders in the FilePicker Toggle
+            "single_click_folder":         f'INTEGER DEFAULT {int(False)}',
+# FC: Slideshow
+            "slideshow_is_playing":        f'INTEGER DEFAULT {int(False)}',
             "slideshow_random_order":      f'INTEGER DEFAULT {int(False)}',
             "slideshow_tab_only":          f'INTEGER DEFAULT {int(False)}',
             "slideshow_transition_dur":    f'REAL    DEFAULT 0.5',           # currently unused
@@ -293,12 +295,13 @@ async def connect():
             "zoom_times":                  f'REAL    DEFAULT 4.0',
         },
         renames=[
-            ("grid_image_ratio",      "cell_image_ratio"),
-            ("minimize_on_close",     "background_on_close"),
-            ("start_in_tray",         "start_in_background"),
-            ("tray_notifs_interval",  "bg_notifs_interval"),
-            ("tray_refresh_interval", "bg_refresh_interval"),
-            ("refresh_workers",       "max_connections"),
+            ("grid_image_ratio",        "cell_image_ratio"),
+            ("minimize_on_close",       "background_on_close"),
+            ("start_in_tray",           "start_in_background"),
+            ("tray_notifs_interval",    "bg_notifs_interval"),
+            ("tray_refresh_interval",   "bg_refresh_interval"),
+            ("refresh_workers",         "max_connections"),
+            ("slideshow_start_playing", "slideshow_is_playing"),
         ]
     )
     await connection.execute("""
@@ -330,7 +333,7 @@ async def connect():
             "last_status_change":          f'INTEGER DEFAULT 0',
             "score":                       f'REAL    DEFAULT 0',
             "votes":                       f'INTEGER DEFAULT 0',
-            "rating":                      f'INTEGER DEFAULT 0',
+            "rating":                      f'REAL    DEFAULT 0',
 # FC: Swap order finished, installed
             "installed":                   f'TEXT    DEFAULT ""',
             "finished":                    f'TEXT    DEFAULT ""',
@@ -385,6 +388,7 @@ async def connect():
             "icon":                        f'TEXT    DEFAULT "{Tab.base_icon()}"',
             "color":                       f'TEXT    DEFAULT NULL',
             "position":                    f'INTEGER DEFAULT 0',
+# FC: Store ID's of pinned games
             "pinned_games":                f'TEXT    DEFAULT "[]"',
         }
     )
@@ -493,11 +497,9 @@ async def load_games(id: int = None):
 
 
 async def load():
-# FC: Sort case insensitive by name, use lower() because NOCASE don't work with SQLite
     cursor = await connection.execute("""
         SELECT *
         FROM labels
-        ORDER BY lower(name)
     """)
     for label in await cursor.fetchall():
         Label.add(row_to_cls(label, Label))

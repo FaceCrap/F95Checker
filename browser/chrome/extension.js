@@ -1,6 +1,7 @@
 const rpcPort = 57095;
 const rpcURL = `http://127.0.0.1:${rpcPort}`;
 let games = [];
+let tabs = [];
 let settings = {};
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -36,6 +37,9 @@ const getData = async () => {
     let res;
     res = await rpcCall('GET', '/games', null);
     games = res ? await res.json() : [];
+    res = await rpcCall('GET', '/tabs', null);
+    tabs = res ? await res.json() : [];
+    buildMenus();
     res = await rpcCall('GET', '/settings', null);
     settings = res ? await res.json() : {
         "icon_glow": true,
@@ -44,8 +48,9 @@ const getData = async () => {
     };
 };
 
-const addGame = async (url, tabId) => {
-    await rpcCall('POST', '/games/add', JSON.stringify([url]), tabId);
+// rpcTab: F95Checker tab id to put the game in, -1 or undefined for the first tab (Default / New)
+const addGame = async (url, tabId, rpcTab = -1) => {
+    await rpcCall('POST', '/games/add', JSON.stringify({ urls: [url], tab: rpcTab }), tabId);
     await sleep(0.5 * 1000);
     await update(tabId);
 };
@@ -108,16 +113,6 @@ const update = async (tabId) => {
                 icon.style.color = game.color;
                 return [icon, game.color];
             };
-            const createUpdate = (gameId) => {
-                const icon = document.createElement('i');
-                const game = games.find(g => g.id === gameId);
-                icon.classList.add('mdi');
-                icon.style.setProperty('--mdi-i', `'${game.update}'`);
-                icon.style.margin = '0';
-                icon.style.padding = '0';
-                icon.style.color = game.updclr;
-                return [icon, game.updclr];
-            };
             const createNbsp = () => {
                 const span = document.createElement('span');
                 span.classList.add('label-append');
@@ -173,11 +168,6 @@ const update = async (tabId) => {
 
                     const container = createContainer();
                     const [icon, color] = createIcon(elemId);
-//                    const game = games.find(g => g.id === elemId);
-//                    if (game.update) {
-//                        const [update, __] = createUpdate(elemId);
-//                        container.prepend(update);
-//                    }
                     container.prepend(icon);
 
                     if (isImage) {
@@ -197,8 +187,8 @@ const update = async (tabId) => {
 
                     if (!isImage && elem.children.length > 0) {
                         // Search page
-                        container.style.fontSize = '1.75em';
-                        container.style.verticalAlign = '-6px';
+                        container.style.fontSize = '1.65em';
+                        container.style.verticalAlign = '-5px';
                         const whitespaces = elem.querySelectorAll('span.label-append');
                         if(whitespaces.length > 0) {
                             const lastWhitespace = whitespaces[whitespaces.length - 1];
@@ -219,8 +209,8 @@ const update = async (tabId) => {
                         thumb.insertAdjacentElement('beforebegin', container);
                     } else {
                         // Everywhere else
-                        container.style.fontSize = '1.5em';
-                        container.style.verticalAlign = '-3px';
+                        container.style.fontSize = '1.2em';
+                        container.style.verticalAlign = '-2px';
                         elem.insertAdjacentElement('beforebegin', container);
                         elem.insertAdjacentElement('beforebegin', createNbsp());
                     }
@@ -229,18 +219,13 @@ const update = async (tabId) => {
             const addPageIcon = () => {
                 const id = extractThreadId(document.location);
                 const container = createContainer();
-                container.style.fontSize = '1.5em';
-                container.style.verticalAlign = '-6px';
+                container.style.fontSize = '1em';
+                container.style.verticalAlign = '-1px';
                 container.style.margin = '0px';
                 const title = document.getElementsByClassName('p-title-value')[0];
                 if (title) {
                     if (games.map(g => g.id).includes(id)) {
                         const [icon, _] = createIcon(id);
-//                        const game = games.find(g => g.id === id);
-//                        if (game.update) {
-//                            const [update, __] = createUpdate(id);
-//                            container.prepend(update);
-//                        }
                         container.prepend(icon);
                         title.insertBefore(
                             container,
@@ -253,7 +238,6 @@ const update = async (tabId) => {
                     };
                 }
             };
-            // observer for Latest Updates page
             const installHighlighterMutationObservers = () => {
                 const tiles = document.querySelectorAll('div.resource-tile_body');
                 tiles.forEach((tile) => {
@@ -261,33 +245,12 @@ const update = async (tabId) => {
                     observer.observe(tile, { attributes: true, subtree: true });
                 });
             }
-			// observer for community tagz row
-            const installHighlighterMutationObserverz = () => {
-                const observer = new MutationObserver((mutations) => {
-                    mutations.forEach((mutation) => {
-                        mutation.addedNodes.forEach((node) => {
-                            if (node.nodeType !== Node.ELEMENT_NODE) return;
-                            let tagzRow = null;
-                            if (node.matches('div.f95z-tags-row')) {
-                                tagzRow = node;
-                            } else {
-                                tagzRow = node.querySelector('div.f95z-tags-row');
-                            }
-                            if (tagzRow) {
-                                highlightTagz(tagzRow);
-                            }
-                        });
-                    });
-                });
-
-                observer.observe(document.body, { childList: true, subtree: true });
-            };
-            const highlightColors = {
-                1: { text: 'white', background: '#006600', border: '1px solid #ffffff55' }, // Positive
-                2: { text: 'white', background: '#990000', border: '1px solid #ffffff55' }, // Negative
-                3: { text: 'white', background: '#000000', border: '1px solid #ffffff55' }, // Critical
-            };
             const highlightTags = () => {
+                const highlightColors = {
+                    1: { text: 'white', background: '#006600', border: '1px solid #ffffff55' }, // Positive
+                    2: { text: 'white', background: '#990000', border: '1px solid #ffffff55' }, // Negative
+                    3: { text: 'white', background: '#000000', border: '1px solid #ffffff55' }, // Critical
+                };
                 // Latest Updates
                 const hoveredTiles = document.querySelectorAll('div.resource-tile-hover');
                 hoveredTiles.forEach((tile) => {
@@ -316,19 +279,6 @@ const update = async (tabId) => {
                     }
                 });
             };
-            // community voted tag list
-            const highlightTagz = (tagzRow) => {
-	            const tagzSpans = tagzRow.querySelectorAll('span.f95z-name');
-                tagzSpans.forEach((span) => {
-                    const name = span.innerText;
-                    if (settings.tags_highlights.hasOwnProperty(name)) {
-                        const highlight = settings.tags_highlights[name];
-                        span.style.color = highlightColors[highlight].text;
-                        span.style.backgroundColor = highlightColors[highlight].background;
-                        span.style.border = highlightColors[highlight].border;
-                    }
-                });
-            };
             const doUpdate = () => {
                 injectCustomWebfont();
                 removeOldIcons();
@@ -336,7 +286,6 @@ const update = async (tabId) => {
                 addPageIcon();
                 if (settings.highlight_tags) {
                     installHighlighterMutationObservers();
-                    installHighlighterMutationObserverz();
                     highlightTags();
                 }
             };
@@ -361,47 +310,71 @@ chrome.webNavigation.onCompleted.addListener(
     { url: [{ hostSuffix: 'f95zone.to' }] }
 );
 
-// Click on extension icon
-chrome.action.onClicked.addListener((tab) => {
-    addGame(tab.url, tab.id);
+// Choice made in the extension icon popup (popup.js)
+chrome.runtime.onMessage.addListener((msg) => {
+    if (msg && msg.type === 'add-to-tab') {
+        addGame(msg.url, msg.tabId, msg.rpcTab);
+    }
 });
 
 // Context menus
-chrome.contextMenus.create({
-    id: `add-page-to-f95checker`,
-    title: `Add this page to F95Checker`,
-    contexts: ['page'],
-    documentUrlPatterns: ['*://*.f95zone.to/threads/*'],
-},
-() => {
-    if (chrome.runtime.lastError) {
-        // swallow the error since it's non-fatal anyway
-    }
-});
-chrome.contextMenus.create({
-    id: `add-link-to-f95checker`,
-    title: `Add this link to F95Checker`,
-    contexts: ['link'],
-    targetUrlPatterns: ['*://*.f95zone.to/threads/*'],
-},
-() => {
-    if (chrome.runtime.lastError) {
-        // swallow the error since it's non-fatal anyway       
-    }
-});
+// Each entry is a submenu listing the F95Checker tabs.
+// Submenu's are rebuilt whenever the tabs change.
+// Fallback to plain entries if F95Checker can't be reached.
+const menuEntries = [
+    {
+        id: 'add-page-to-f95checker',
+        title: 'Add this page to F95Checker',
+        contexts: ['page'],
+        documentUrlPatterns: ['*://*.f95zone.to/threads/*'],
+    },
+    {
+        id: 'add-link-to-f95checker',
+        title: 'Add this link to F95Checker',
+        contexts: ['link'],
+        targetUrlPatterns: ['*://*.f95zone.to/threads/*'],
+    },
+];
+let menusSignature = null;
+let menusBuilding = Promise.resolve();
+function buildMenus() {
+    // Chained so overlapping getData() calls can't interleave removeAll() and create()
+    menusBuilding = menusBuilding.then(() => new Promise((resolve) => {
+        const signature = JSON.stringify(tabs.map((t) => [t.id, t.name]));
+        if (signature === menusSignature) {
+            resolve();
+            return;
+        }
+        menusSignature = signature;
+        chrome.contextMenus.removeAll(() => {
+            for (const entry of menuEntries) {
+                chrome.contextMenus.create(entry);
+                for (const tab of tabs) {
+                    chrome.contextMenus.create({
+                        id: `${entry.id}:${tab.id}`,
+                        parentId: entry.id,
+                        title: tab.name.replace(/&/g, '&&'),
+                        contexts: entry.contexts,
+                    });
+                }
+            }
+            resolve();
+        });
+    }));
+}
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
     try {
+        const [action, rpcTab] = String(info.menuItemId).split(':');
         switch (info.menuItemId) {
             case 'add-link-to-f95checker':
             case 'add-page-to-f95checker':
-                addGame(info.linkUrl || info.pageUrl, tab.id);
+                addGame(info.linkUrl || info.pageUrl, tab.id, rpcTab === undefined ? -1 : parseInt(rpcTab));
                 break;
         }
     } catch (error) {
         // swallow the error since it's non-fatal anyway
     }
-    
 });
 
 setInterval(getData, 5 * 60 * 1000); // 5 minutes

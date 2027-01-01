@@ -5,7 +5,7 @@ import sys
 from common import meta
 
 # Main metadata
-name = "F95Checker-Test"
+name = "F95Checker-Alt"
 version = meta.version
 identifier = "io.github.willy-jl.f95checker"
 icon = meta.self_path / "resources/icons/icon"

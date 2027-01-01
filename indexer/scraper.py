@@ -110,11 +110,17 @@ async def thread(id: int) -> dict[str, str] | f95zone.IndexerError | None:
                     ret.name = update["title"] or ret.name
                     ret.developer = update["creator"] or ret.developer
                     ret.score = round(update["rating"], 1)
-                    ret.image_url = parser.attachment(update["cover"]) or ret.image_url
+                    if len(update["cover"]) > len("https://"):
+                        ret.image_url = (
+                            parser.attachment(update["cover"]) or ret.image_url
+                        )
                     # Append screens from latest updates that are missing in the thread
                     for preview_url in update["screens"]:
                         preview_url = parser.attachment(preview_url)
-                        if preview_url != ret.image_url and preview_url not in ret.previews_urls:
+                        if (
+                            preview_url != ret.image_url
+                            and preview_url not in ret.previews_urls
+                        ):
                             ret.previews_urls.append(preview_url)
                     last_promoted = parser.datestamp(update["ts"])
                     if (

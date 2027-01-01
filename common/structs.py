@@ -632,6 +632,43 @@ class Filter:
     def __post_init__(self):
         self.id = id(self)
 
+@dataclasses.dataclass(slots=True)
+class SearchLogic:
+    nodes: list["SearchLogic"]
+    token: str
+    logic: str
+    type: str
+    invert: bool
+    id: int = None
+
+    def __init__(self, token: str = None, logic: str = "&", invert: bool = False, type: str = "&", nodes: list["SearchLogic"] = None):
+        self.nodes = nodes if nodes else []
+        self.token = token
+        self.logic = logic
+        self.invert = invert
+        self.type = type
+
+    def __repr__(self):
+        return f"{{token={self.token}, logic={self.logic}, type={self.type}, invert={self.invert}, nodes={self.nodes}}}"
+
+    def __str__(self):
+        output = ""
+        if self.invert: output += "not "
+        if self.token: output += self.token 
+        if self.type in ["<", "<=", "=", ">=", ">"]: output += self.type
+        if self.nodes:
+            node_delim = " or " if self.logic == "|" else " and "
+            if len(self.nodes) > 1: output += "("
+            for node in self.nodes: output += str(node) + node_delim
+            output = output[:-len(node_delim)]
+            if len(self.nodes) > 1: output += ")"
+        return output
+
+    def __eq__(self, node: "SearchLogic"):
+        return (node.logic == self.logic) & (node.type == self.type) & (node.token == self.token) & (node.invert == self.invert)
+
+    def __post_init__(self):
+        self.id = id(self)
 
 TimelineEventType = IntEnumHack("TimelineEventType", [
     ("GameAdded",        (1,  {"display": "Added",             "icon": "alert_decagram", "args_min": 0, "template": "Added to the library"})),
@@ -663,7 +700,7 @@ class TimelineEvent:
 @dataclasses.dataclass(slots=True)
 class Review:
     user: str
-    score: int
+    score: float
     message: str
     likes: int
     timestamp: int
@@ -943,8 +980,10 @@ class Settings:
     scroll_smooth_speed         : float
     select_executable_after_add : bool
     show_remove_btn             : bool
-# FC: Cycle images
-    slideshow_start_playing     : bool
+# FC: FilePicker
+    single_click_folder         : bool
+# FC: Slideshow
+    slideshow_is_playing        : bool
     slideshow_tab_only          : bool
     slideshow_interval          : int
     slideshow_random_order      : bool
@@ -977,7 +1016,9 @@ class Settings:
             from modules import globals
             self.default_exe_dir[globals.os] = self.default_exe_dir[""]
             del self.default_exe_dir[""]
-
+# FC: Safeguard if slideshow played when crashing, so it won't start when relaunching
+        if self.slideshow_is_playing > 0:
+            self.slideshow_is_playing = 0
 
 @dataclasses.dataclass(slots=True)
 class Game:
@@ -999,7 +1040,7 @@ class Game:
     playtime           : float
     score              : float
     votes              : int
-    rating             : int
+    rating             : float
     finished           : str
     installed          : str
     updated            : bool | None

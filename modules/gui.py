@@ -42,6 +42,7 @@ from common.structs import (
     MsgBox,
     Os,
     ProxyType,
+    SearchLogic,
     SortSpec,
     Status,
     Tab,
@@ -173,7 +174,7 @@ class Columns:
             resizable=False,
         )
         self.added_on = self.Column(
-            self, f"{icons.plus} Added On",
+            self, f"{icons.plus} Added",
             default=True,
             sortable=True,
             resizable=False,
@@ -353,6 +354,9 @@ class MainGUI():
         self.repeat_chars = False
         self.scroll_percent = 0.0
         self.prev_manual_sort = 0
+# FC: Slideshow
+        self.slideshow_images = []
+        self.slideshow_pending = 0
         self.add_box_valid = False
         self.bg_mode_paused = False
         self.recalculate_ids = True
@@ -434,7 +438,7 @@ class MainGUI():
 
         # Create a windowed mode window and its OpenGL context
 # FC: Different Window caption to distinguish versions
-        self.window: glfw._GLFWwindow = glfw.create_window(*size, "F95Checker-Test", None, None)
+        self.window: glfw._GLFWwindow = glfw.create_window(*size, "F95Checker-Alt", None, None)
         if not self.window:
             print("Could not initialize Window")
             glfw.terminate()
@@ -464,7 +468,7 @@ class MainGUI():
         self.glfw_platform = glfw.get_platform()
         if self.glfw_platform == glfw.PLATFORM_WAYLAND:
             try:
-                import pywayland.client
+                import pywayland.client # pyright: ignore[reportMissingImports]
                 def on_global(registry, name, interface, version):
                     self.wayland_protocols[interface] = version
                 with pywayland.client.Display() as display:
@@ -915,7 +919,10 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
         if globals.settings.background_on_close:
             self.hide()
             glfw.set_window_should_close(self.window, False)
-
+        else:
+            globals.settings.slideshow_is_playing = False
+            async_thread.run(db.update_settings("slideshow_is_playing"))
+            
     def minimize_callback(self, window: glfw._GLFWwindow, minimized: int):
         self.minimized = minimized
 
@@ -928,7 +935,9 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
 
     def drop_callback(self, window: glfw._GLFWwindow, items: list[str]):
         paths = [pathlib.Path(item) for item in items]
-        if globals.popup_stack and isinstance(picker := getattr(globals.popup_stack[-1].func, "__self__", None), filepicker.FilePicker):
+        with globals.popup_stack_lock:
+            is_picker = globals.popup_stack and isinstance(picker := getattr(globals.popup_stack[-1].func, "__self__", None), filepicker.FilePicker)
+        if is_picker:
             path = paths[0]
             if (picker.dir_picker and path.is_dir()) or (not picker.dir_picker and path.is_file()):
                 picker.selected = str(path)
@@ -945,8 +954,8 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
 # FC: Callback for the idletimer to signal slideshow should start.
 # FC: Currently unused due to reverting back from pure GLFW mode
     def slideshow_callback(self):
-        globals.settings.slideshow_start_playing = True
-        async_thread.run(db.update_settings("slideshow_start_playing"))
+        globals.settings.slideshow_is_playing = True
+        async_thread.run(db.update_settings("slideshow_is_playing"))
 
     @property
     def hidden(self):
@@ -1045,11 +1054,6 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                             self.scroll_energy = 0.0
                         imgui.io.mouse_wheel = scroll_now
 
-# FC: Slideshow
-                    if globals.settings.slideshow_start_playing:
-                        mouse_pos = (1, 1)
-                        win_hovered = True
-
                     # Redraw only when needed
                     launch_state_changed = callbacks.launch_state_changed
                     callbacks.launch_state_changed = False
@@ -1057,6 +1061,9 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                     globals.popup_stack_changed = False
                     draw = (
                         (api.downloads and any(dl.state in (dl.State.Verifying, dl.State.Extracting) for dl in api.downloads.values()))
+                        or (globals.settings.slideshow_is_playing and (
+                            self.slideshow_prev_time == 0 or self.slideshow_pending
+                            or time.monotonic() - self.slideshow_prev_time > globals.settings.slideshow_interval))                        
                         or (imagehelper.redraw and globals.settings.play_gifs and (self.focused or globals.settings.play_gifs_unfocused))
                         or imgui.io.mouse_wheel or self.input_chars or any(imgui.io.mouse_down) or any(imgui.io.keys_down)
                         or (prev_mouse_pos != mouse_pos and (prev_win_hovered or win_hovered))
@@ -1104,72 +1111,84 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                         imgui.push_style_var(imgui.STYLE_WINDOW_BORDERSIZE, 0)
                         imgui.begin("F95Checker", closable=False, flags=self.window_flags)
                         imgui.pop_style_var()
-                        sidebar_size = self.scaled(self.sidebar_size)
-
-                        # Main pane
-                        imgui.begin_child("###main_frame", width=-sidebar_size)
-                        self.hovered_game = None
-                        # Tabbar
-                        self.draw_tabbar()
-                        # Games container
-                        match globals.settings.display_mode.value:
-                            case DisplayMode.list.value:
-                                self.draw_games_list()
-                            case DisplayMode.grid.value:
-                                self.draw_games_grid()
-                            case DisplayMode.kanban.value:
-                                self.draw_games_kanban()
-                        # Bottombar
-                        self.draw_bottombar()
-                        imgui.end_child()
-
-                        # Prepare bottom status / watermark text (done before sidebar to get text offset from bottom of window)
-                        if (count := api.images_counter.count) > 0:
-                            text = f"Downloading {count} image{'s' if count > 1 else ''}..."
-                        elif (count := api.full_checks_counter.count) > 0:
-                            text = f"Fetching {count} full thread{'s' if count > 1 else ''}..."
-                        elif (count := api.fast_checks_counter) > 0:
-                            text = f"Validating {count} cached item{'s' if count > 1 else ''}..."
-                        elif globals.last_update_check is None:
-                            text = "Checking for updates..."
-                        elif api.f95_ratelimit_forum._waiters or api.f95_ratelimit_attachments._waiters or api.f95_ratelimit_sleeping.count:
-                            text = f"Waiting for F95zone ratelimit..."
-                        elif (count := imagehelper.compress_counter) > 0:
-                            text = "Compressing images..." if count == 1 else f"Compressing {count} frames..."
+                        if globals.settings.slideshow_is_playing:
+                            self.draw_slideshow()
                         else:
-                            text = self.watermark_text
-                        _3 = self.scaled(3)
-                        _6 = self.scaled(6)
-                        text_size = imgui.calc_text_size(text)
-                        text_x = size.x - text_size.x - _6
-                        text_y = size.y - text_size.y - _6
+                            sidebar_size = self.scaled(self.sidebar_size)
 
-                        # Sidebar
-                        imgui.same_line(spacing=imgui.style.item_spacing.x)
-                        imgui.begin_child("###sidebar_frame", width=sidebar_size - imgui.style.item_spacing.x + 1, height=-text_size.y)
-                        self.draw_sidebar()
-                        imgui.end_child()
+                            # Main pane
+                            imgui.begin_child("###main_frame", width=-sidebar_size)
+                            self.hovered_game = None
+                            # Tabbar
+                            self.draw_tabbar()
+                            # Games container
+                            match globals.settings.display_mode.value:
+                                case DisplayMode.list.value:
+                                    self.draw_games_list()
+                                case DisplayMode.grid.value:
+                                    self.draw_games_grid()
+                                case DisplayMode.kanban.value:
+                                    self.draw_games_kanban()
+                            # Bottombar
+                            self.draw_bottombar()
+                            imgui.end_child()
 
-                        # Status / watermark text
-                        imgui.set_cursor_screen_pos((text_x - _3, text_y))
-                        if imgui.invisible_button("", width=text_size.x + _6, height=text_size.y + _3):
-                            utils.push_popup(self.draw_about_popup)
-                        elif imgui.is_item_clicked(imgui.MOUSE_BUTTON_MIDDLE):
-                            callbacks.open_webpage(api.f95_host)
-                        imgui.set_cursor_screen_pos((text_x, text_y))
-                        imgui.text(text)
+                            # Prepare bottom status / watermark text (done before sidebar to get text offset from bottom of window)
+                            if (count := api.images_counter.count) > 0:
+                                text = f"Downloading {count} image{'s' if count > 1 else ''}..."
+                            elif (count := api.full_checks_counter.count) > 0:
+                                text = f"Fetching {count} full thread{'s' if count > 1 else ''}..."
+                            elif (count := api.fast_checks_counter) > 0:
+                                text = f"Validating {count} cached item{'s' if count > 1 else ''}..."
+                            elif globals.last_update_check is None:
+                                text = "Checking for updates..."
+                            elif api.f95_ratelimit_forum._waiters or api.f95_ratelimit_attachments._waiters or api.f95_ratelimit_sleeping.count:
+                                text = f"Waiting for F95zone ratelimit..."
+                            elif (count := imagehelper.compress_counter) > 0:
+                                text = "Compressing images..." if count == 1 else f"Compressing {count} frames..."
+                            else:
+                                text = self.watermark_text
+                            _3 = self.scaled(3)
+                            _6 = self.scaled(6)
+                            text_size = imgui.calc_text_size(text)
+                            text_x = size.x - text_size.x - _6
+                            text_y = size.y - text_size.y - _6
 
-                        # Popups
-                        open_popup_count = 0
-                        for popup in globals.popup_stack:
-                            opened, closed = popup()
-                            if closed:
-                                globals.popup_stack.remove(popup)
-                                globals.popup_stack_changed = True
-                            open_popup_count += opened
-                        # Popups are closed all at the end to allow stacking
-                        for _ in range(open_popup_count):
-                            imgui.end_popup()
+                            # Sidebar
+                            imgui.same_line(spacing=imgui.style.item_spacing.x)
+                            imgui.begin_child("###sidebar_frame", width=sidebar_size - imgui.style.item_spacing.x + 1, height=-text_size.y)
+                            self.draw_sidebar()
+                            imgui.end_child()
+
+                            # Status / watermark text
+                            imgui.set_cursor_screen_pos((text_x - _3, text_y))
+                            if imgui.invisible_button("", width=text_size.x + _6, height=text_size.y + _3):
+                                utils.push_popup(self.draw_about_popup)
+                            elif imgui.is_item_clicked(imgui.MOUSE_BUTTON_MIDDLE):
+                                callbacks.open_webpage(api.f95_host)
+                            imgui.set_cursor_screen_pos((text_x, text_y))
+                            imgui.text(text)
+
+                        with globals.popup_stack_lock:
+                            # Popups
+                            open_popup_count = 0
+                            ran_popups = []
+                            for popup in globals.popup_stack.copy():
+                                opened, closed = popup()
+                                ran_popups.append(f"{popup.uuid}: opened={opened} {popup.func}()")
+                                if closed:
+                                    globals.popup_stack.remove(popup)
+                                    globals.popup_stack_changed = True
+                                open_popup_count += opened
+                            # Popups are closed all at the end to allow stacking
+                            for _ in range(open_popup_count):
+                                try:
+                                    imgui.end_popup()
+                                except imgui.core.ImGuiError:
+                                    msg = "Popup stack:\n"
+                                    for ran_popup in ran_popups:
+                                        msg += f"{ran_popup}\n"
+                                    raise Exception(msg)
 
                         # Close main window (technically popups are inside the window, and inside one another - this gives proper stacking order)
                         imgui.end()
@@ -1422,26 +1441,6 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
             mouse_pos = imgui.get_mouse_pos()
             imgui.set_next_window_position(mouse_pos.x + 32, mouse_pos.y)
 # FC: Change overlooked tooltip to hover text
-            """
-            imgui.begin_tooltip()
-            imgui.push_text_wrap_pos(min(imgui.get_font_size() * 35, imgui.io.display_size.x))
-            imgui.text(
-                "This game has new tags that F95Checker failed to recognize:\n"
-                + "\n".join(f" - {tag}" for tag in game.unknown_tags)
-            )
-            imgui.text(
-                "To copy them:\n"
-                f"{icons.menu_right} Shift + Left click\n"
-                f"{icons.menu_right} Use Copy button in Tags section\n"
-            )
-            imgui.text(
-                "To remove this marker:\n"
-                f"{icons.menu_right} Middle click\n"
-                f"{icons.menu_right} Alt + Left click\n"
-            )
-            imgui.pop_text_wrap_pos()
-            imgui.end_tooltip()
-            """
             unknown_tags = "\n".join(f" - {tag}" for tag in game.unknown_tags)
             self.draw_hover_text(
                 "This game has new tags that F95Checker failed to recognize:\n"
@@ -1607,9 +1606,9 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                 checkbox = imgui.checkbox
             else:
                 checkbox = imgui._checkbox
-# FC: Put label before checkbox
             if label != "":
                 imgui.align_text_to_frame_padding()
+# FC: Put label before checkbox
                 imgui.text(label + "")
                 imgui.same_line()
             changed, _ = checkbox(f"###{game.id}_installed", bool(game.installed))
@@ -1657,7 +1656,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                     if game.selected:
                         game.rating = 0
             imgui.same_line()
-        changed, value = ratingwidget.ratingwidget("", game.rating if game else 0)
+        changed, value = ratingwidget.ratingwidget(f"###{game.id}_rating" if game else "", game.rating if game else -1.0)
         if changed:
             if game:
                 game.rating = value
@@ -1742,7 +1741,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                     game.updated = False
         else:
 # FC: Put label before checkbox and push to edge of contextmenu
-            imgui.text(label_off + " \t")
+            imgui.text(label_off + "  \t")
             imgui.same_line()
             if imgui.small_button(icons.check):
                 for game in globals.games.values():
@@ -2176,7 +2175,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                 if message.find('Launched') > -1:
                     start_x = imgui.get_cursor_pos_x() + imgui.calc_text_size('Launched "').x
                 else:
-# FC: Print "from"and "to" names on separate lines
+# FC: Print "from" and "to" names on separate lines
                     start_x = imgui.get_cursor_pos_x() + imgui.calc_text_size('Name changed from').x
                 avail = imgui.get_content_region_available()
                 width = imgui.calc_text_size(message).x
@@ -2515,9 +2514,30 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                 carousel_ids.append(id)
         return carousel_ids
 
+    def draw_image_info(self, info_text: str, top: bool):
+        # Draw the image info_text at the top (top==True) or bottom (top==False) on the viewer
+        imgui.push_font(imgui.fonts.bold)
+        size = imgui.io.display_size
+        info_text_size = imgui.calc_text_size(info_text)
+        padding = self.scaled(8)
+        margin = self.scaled(20)
+        info_text_x = (size.x - info_text_size.x) / 2
+        if top:
+            info_text_y = margin + info_text_size.y
+        else:
+            info_text_y = size.y - margin - info_text_size.y
+        fg_draw_list = imgui.get_foreground_draw_list()
+        fg_draw_list.add_rect_filled(
+            info_text_x - padding * 1.5, info_text_y - padding,
+            info_text_x + info_text_size.x + padding * 1.5, info_text_y + info_text_size.y + padding,
+            imgui.get_color_u32_rgba(0, 0, 0, 0.5), rounding=info_text_size.y / 2 + padding,
+        )
+        fg_draw_list.add_text(info_text_x, info_text_y, imgui.get_color_u32_rgba(*globals.settings.style_text), info_text)
+        imgui.pop_font()
+
     def draw_game_info_popup(self, game: Game, carousel_ids: list = None, carousel_idx: int = None, popup_uuid: str = ""):
         # Track which game (and which carousel position) is currently shown in
-        # the info popup so the kanban view can highlight just that one cell.
+        # the info popup so the kanban view can highlight just that one game.
         self.info_popup_game_id = game.id
         def popup_content():
             nonlocal carousel_ids, carousel_idx
@@ -2531,7 +2551,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                 avail = avail._replace(x=avail.x - imgui.style.scrollbar_size)
             close_image = False
             zoom_popup = False
-            rounding = 0 # self.scaled(globals.settings.style_corner_radius)
+            rounding = self.scaled(globals.settings.style_corner_radius)
             out_height = (min(avail.y, self.scaled(690)) * self.scaled(0.4)) or 1
             out_width = avail.x or 1
             if image.error:
@@ -2799,9 +2819,11 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                             if hovered and mouse_clicked:
                                 nav_clicked = True
                                 cycle_fullscreen_viewer(diff)
+                        imgui.pop_font()
 
                         # Draw the image counter at the bottom of the viewer
-                        imgui.pop_font()
+                        self.draw_image_info(f"{self.fullscreen_viewer_i + 1} / {images_count}", False)
+                        """
                         imgui.push_font(imgui.fonts.bold)
                         counter = f"{self.fullscreen_viewer_i + 1} / {images_count}"
                         counter_size = imgui.calc_text_size(counter)
@@ -2815,6 +2837,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                         )
                         draw_list.add_text(counter_x, counter_y, imgui.get_color_u32_rgba(*globals.settings.style_text), counter)
                         imgui.pop_font()
+                        """
 
                     if image_clicked and not nav_clicked:
                         imgui.close_current_popup()
@@ -2880,7 +2903,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                 imgui.text(game.version)
 
                 imgui.table_next_column()
-                imgui.text_disabled("Added On:")
+                imgui.text_disabled("Added:")
                 imgui.same_line()
                 imgui.text(game.added_on.display)
 
@@ -2898,7 +2921,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                 imgui.text(game.developer)
 
                 imgui.table_next_column()
-                imgui.text_disabled("Last Updated:")
+                imgui.text_disabled("Updated:")
                 imgui.same_line()
                 imgui.text(game.last_updated.display or "Unknown")
 
@@ -2912,7 +2935,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                 self.draw_status_widget(game.status)
 
                 imgui.table_next_column()
-                imgui.text_disabled("Last Launched:")
+                imgui.text_disabled("Launched:")
                 imgui.same_line()
                 imgui.text(game.last_launched.display or "Never")
                 if game.finished != (game.installed or game.version):
@@ -3046,7 +3069,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                     else:
                         imgui.text_disabled("Either this game doesn't have a description, or the thread is not formatted properly!")
                     imgui.end_tab_item()
-# FC: Use same formatting as in other places
+# FC: Use same code formatting as in other places
                 if not game.custom and imgui.begin_tab_item((
                     icons.tray_arrow_down
                 ) + " Downloads###downloads")[0]:
@@ -3068,8 +3091,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                     self.draw_hover_text(
                         "Left clicking opens the webpage in your chosen browser.\n"
                         "Middle clicking copies the link to your clipboard.\n\n"
-                        "There's 3 types of links that work slightly different:\n"
-                        f"{icons.link}Direct: Plain download link, retrieved with automated integrated browser\n"
+                        "There's 2 types of links that work slightly different:\n"
                         f"{icons.domino_mask}Masked: CAPTCHA protected link, unmasked with automated integrated browser\n"
                         f"{icons.open_in_app}Forum: Link internal to F95zone, no special processing\n"
                     )
@@ -3089,18 +3111,19 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                                         # Use thread url when link is missing
                                         link = game.url
                                     if link.startswith("//"):
-                                        # XPath expression
-                                        if imgui.small_button(icons.link + mirror):
-                                            callbacks.redirect_xpath_link(game.url, link)
-                                        if imgui.is_item_clicked(imgui.MOUSE_BUTTON_MIDDLE):
-                                            callbacks.redirect_xpath_link(game.url, link, copy=True)
-                                    elif link.startswith(f"{api.f95_host}/masked/"):
-                                        # Masked link
-                                        if imgui.small_button(icons.domino_mask + mirror):
-                                            callbacks.redirect_masked_link(link)
-                                        if imgui.is_item_clicked(imgui.MOUSE_BUTTON_MIDDLE):
-                                            callbacks.redirect_masked_link(link, copy=True)
-                                    elif link.startswith(api.f95_host):
+                                        if f"{api.f95_host}/dl/" in link:
+                                            # XPath expression for masked link
+                                            if imgui.small_button(icons.domino_mask + mirror):
+                                                callbacks.redirect_xpath_masked_link(game.url, link)
+                                            if imgui.is_item_clicked(imgui.MOUSE_BUTTON_MIDDLE):
+                                                callbacks.redirect_xpath_masked_link(game.url, link, copy=True)
+                                        else:
+                                            # XPath expression for direct link, doesn't seem to be used anymore but let's keep it for now
+                                            if imgui.small_button(icons.link + mirror):
+                                                callbacks.redirect_xpath_link(game.url, link)
+                                            if imgui.is_item_clicked(imgui.MOUSE_BUTTON_MIDDLE):
+                                                callbacks.redirect_xpath_link(game.url, link, copy=True)
+                                    elif link.startswith(f"{api.f95_host}/"):
                                         # F95zone link
                                         if imgui.small_button(icons.open_in_app + mirror):
                                             callbacks.open_webpage(link)
@@ -3162,7 +3185,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                             imgui.tree_pop()
                     imgui.end_tab_item()
 
-# FC: Use same formatting as in other places
+# FC: Use same code formatting as in other places
                 if imgui.begin_tab_item((icons.timeline_clock_outline
                 ) + " Timeline###timeline")[0]:
                     imgui.spacing()
@@ -3203,6 +3226,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                         imgui.text("URL:")
                         imgui.same_line()
                         changed, value = imgui.input_text("###url", game.url)
+# FC: Trigger update only when field no longer active
 #                        if changed:
                         if imgui.is_item_deactivated():
                             game.url = value
@@ -3216,6 +3240,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                         imgui.same_line()
                         imgui.set_next_item_width(imgui.get_content_region_available_width() - self.scaled(120))
                         changed, value = imgui.input_text("###name", game.name) #, flags=imgui.INPUT_TEXT_ENTER_RETURNS_TRUE)
+# FC: Trigger update only when field no longer active
 #                        if changed:
                         if imgui.is_item_deactivated():
                             game.name = value
@@ -3226,6 +3251,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                         imgui.text("Score:")
                         imgui.same_line()
                         changed, value = imgui.drag_float("###score", game.score, change_speed=0.01, min_value=0, max_value=5, format="%.1f/5") #, flags=imgui.INPUT_TEXT_ENTER_RETURNS_TRUE)
+# FC: Trigger update only when field no longer active
 #                        if changed:
                         if imgui.is_item_deactivated():
                             game.score = value
@@ -3236,6 +3262,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                         imgui.same_line()
                         imgui.set_next_item_width(imgui.get_content_region_available_width() / 3.5)
                         changed, value = imgui.input_text("###version", game.version) #, flags=imgui.INPUT_TEXT_ENTER_RETURNS_TRUE)
+# FC: Trigger update only when field no longer active
 #                        if changed:
                         if imgui.is_item_deactivated():
                             game.version = value or "N/A"
@@ -3247,6 +3274,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                         imgui.same_line()
                         imgui.set_next_item_width(imgui.get_content_region_available_width() / 2.1)
                         changed, value = imgui.input_text("###developer", game.developer) #, flags=imgui.INPUT_TEXT_ENTER_RETURNS_TRUE)
+# FC: Trigger update only when field no longer active
 #                        if changed:
                         if imgui.is_item_deactivated():
                             game.developer = value
@@ -3330,6 +3358,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                         imgui.text("Description:")
                         imgui.same_line()
                         changed, value = imgui.input_text_multiline("###description", value=game.description)
+# FC: Trigger update only when field no longer active
 #                        if changed:
                         if imgui.is_item_deactivated():
                             game.description = value
@@ -3342,6 +3371,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                         imgui.text("Changelog:")
                         imgui.same_line()
                         changed, value = imgui.input_text_multiline("###changelog", value=game.changelog)
+# FC: Trigger update only when field no longer active
 #                        if changed:
                         if imgui.is_item_deactivated():
                             game.changelog = value
@@ -3350,7 +3380,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                             imgui.end_popup()
 
                         imgui.pop_item_width()
-
+# FC: Update Timeline on Custom Games
                         changed_name = game.name != old_name and "Custom game" not in old_name
                         changed_developer = game.developer != old_developer and old_developer != ""
                         changed_type = game.type != old_type and old_type != Type.Unchecked
@@ -3358,7 +3388,6 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                         changed_status = game.status != old_status and old_status != Status.Unchecked
                         changed_tags = game.tags != old_tags
                         changed_score = game.score != old_score and old_score != 0
-#                        changed_votes = game.votes != old_votes
 
                         if changed_name:
                             game.add_timeline_event(TimelineEventType.ChangedName, old_name, game.name)
@@ -3666,7 +3695,6 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                     if hide and not count:
                         continue
                     if tab.color:
-# FC: Instead of the tab background, color the text.
 #                        imgui.push_style_color(imgui.COLOR_TAB, *tab.color[:3], 0.5)
 #                        imgui.push_style_color(imgui.COLOR_TAB_ACTIVE, *tab.color)
 #                        imgui.push_style_color(imgui.COLOR_TAB_HOVERED, *tab.color)
@@ -3675,6 +3703,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                         if tab is display_tab:
                             imgui.push_style_color(imgui.COLOR_TEXT, *globals.settings.style_text)
                         else:
+# FC: Instead of the tab background, color the text.
                             imgui.push_style_color(imgui.COLOR_TEXT, *tab.color[:3], 1.0)
                     if imgui.begin_tab_item(
                         f"{tab.icon} {tab.name or 'New Tab'} ({count})###tab_{tab.id}",
@@ -3778,6 +3807,11 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
             self.recalculate_ids = True
             globals.settings.display_tab = new_tab
             async_thread.run(db.update_settings("display_tab"))
+# FC: Reset the slideshow if tab changes and slideshow_tab_only
+            if globals.settings.slideshow_tab_only:
+                self.slideshow_images = []
+                self.slideshow_image_index = -1
+                self.slideshow_prev_time = 0
 # FC: Don't forget to pop the used reduced sized font
         imgui.pop_font()
 
@@ -3840,7 +3874,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                     case FilterMode.Label.value:
                         key = lambda game, f: (f.match in game.labels)
                     case FilterMode.Rating.value:
-                        key = lambda game, f: (game.rating == f.match)
+                        key = lambda game, f: (game.rating >= f.match)
                     case FilterMode.Score.value:
                         key = lambda game, f: (game.score >= f.match)
                     case FilterMode.Status.value:
@@ -3864,11 +3898,11 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                     filtering = True
                 else:
                     search = self.add_box_text.lower()
-                    def key(id):
-                        game = globals.games[id]
-                        return search in game.version.lower() or search in game.developer.lower() or search in game.name.lower() or search in game.notes.lower()
-                    base_ids = filter(key, base_ids)
-                    filtering = True
+                    query: SearchLogic = utils.parse_search(search)
+                    base_ids = set(base_ids)
+                    start_count = len(base_ids)
+                    base_ids = utils.parse_query(query, base_ids)
+                    filtering = len(base_ids) < start_count
             self.filtering = filtering
             # Finally consume the iterators (was lazy up until now)
             base_ids = list(base_ids)
@@ -4030,83 +4064,143 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
         return f"###game_list{tab_id if globals.settings.independent_tab_views else ''}"
 
 # FC: Slideshow
-    def draw_slideshow_image(self, id: int):
+    def draw_slideshow_image(self, id: int, idx: int):
         game = globals.games[id]
         image = game.image
         name = game.name
         slideshow_id = "###slideshow"
         size = imgui.io.display_size
-        scale = 1.0
-        # is this actually needed? Doesn't look like it.
-        win_flags = 0
         if not imgui.is_popup_open(slideshow_id):
             imgui.open_popup(slideshow_id)
 
-# FC: Relative to application window
+        # Relative to application window
         imgui.set_next_window_position(0, 0)
         imgui.set_next_window_size(size.x, size.y)
+        # No scrollbars, the image is positioned manually inside the window
+        win_flags = imgui.WINDOW_NO_SCROLLBAR | imgui.WINDOW_NO_SCROLL_WITH_MOUSE
         imgui.begin_popup(slideshow_id, flags=win_flags)
         imgui.push_style_var(imgui.STYLE_WINDOW_BORDERSIZE, 0)
         imgui.push_style_color(imgui.COLOR_FRAME_BACKGROUND, *imgui.style.colors[imgui.COLOR_WINDOW_BACKGROUND])
-        aspect_ratio = image.height / image.width
-        if aspect_ratio > size.y / size.x:
-            height = size.y
-            width = height / aspect_ratio
-        else:
-            width = size.x
-            height = width * aspect_ratio
-        x = int((size.x - width) / 2)
-        y = int((size.y - height) / 2)
-        fg_draw_list = imgui.get_foreground_draw_list()
-        fg_draw_list.add_image(image.texture_id, (x, y), (x + width, y + height))
-# FC: Draw outlined name of the game so it's visible on lighter backgrounds
-        offsets = [(-2, 0), (2, 0), (0, -2), (0, 2), (-2, -2), (2, -2), (-2, 2), (2, 2), (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)]
-        for offset_x, offset_y in offsets:
-            fg_draw_list.add_text(10 + offset_x, 10 + offset_y, imgui.get_color_u32_rgba(*globals.settings.style_alt_bg), name + ' [' + str(id) + ']')
-        fg_draw_list.add_text(10, 10, imgui.get_color_u32_rgba(*globals.settings.style_text), name + ' [' + str(id) + ']')
 
+        imgui.set_cursor_screen_pos((0, 0))
+        if image.error or image.texture_id == imagehelper.dummy_texture_id():
+            # Still loading (or failed) so it doesn't show the black dummy texture.
+            # Don't trust image.width/height yet (defaults to 1x1, only valid once loaded)
+            imgui.dummy(*size)
+            if not image.error:
+                imagehelper.redraw = True
+        else:
+            aspect_ratio = image.height / image.width
+            if aspect_ratio > size.y / size.x:
+                height = size.y
+                width = height / aspect_ratio
+            else:
+                width = size.x
+                height = width * aspect_ratio
+            # center the image on screen in case dimensions are smaller than display_size
+            x = int((size.x - width) / 2)
+            y = int((size.y - height) / 2)
+            imgui.set_cursor_screen_pos((x, y))
+            image.render(width, height)
+
+# FC: Draw name of the game on semi-transparent rounded rect so it's visible on lighter backgrounds
+        image_info = f"{name} [{str(id)}]"
+        self.draw_image_info(image_info, True)
+        image_info = f"{idx + 1} / {len(self.slideshow_images)}"
+        self.draw_image_info(image_info, False)
+        """
+        fg_draw_list = imgui.get_foreground_draw_list()
+        image_info = f'{idx+1:3d}: ' + name + ' [' + str(id) + ']'
+        # Draw outlined name of the game so it's visible on lighter backgrounds.
+        offsets = [(-2, 0), (2, 0), (0, -2), (0, 2), (-2, -2), (2, -2), (-2, 2), (2, 2), (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)]
+        # First draw the name in black at various offsets
+        for offset_x, offset_y in offsets:
+            fg_draw_list.add_text(10 + offset_x, 10 + offset_y, imgui.get_color_u32_rgba(*globals.settings.style_alt_bg), image_info)
+        # Then draw the name in white on top of the larger black version
+        fg_draw_list.add_text(10, 10, imgui.get_color_u32_rgba(*globals.settings.style_text), image_info)
+        """
         imgui.pop_style_color()
         imgui.pop_style_var()
         imgui.end_popup()
 
+    def slideshow_neighbor(self, direction: int):
+        # Index of the closest image in the given direction (+1 / -1) without errors.
+        count = len(self.slideshow_images)
+        for step in range(1, count + 1):
+            idx = (self.slideshow_image_index + direction * step) % count
+            if not globals.games[self.slideshow_images[idx]].image.error:
+                return idx
+        return None
+
+    def slideshow_navigate(self, direction: int):
+        # Asks for the next (+1) or previous (-1) image. 
+        # Shown as soon as it's loaded, the current one stays up until then.
+        self.slideshow_pending = direction
+
     def draw_slideshow(self):
+# FC: Idle Timer (currently unused)
 #        self.idle_timer.stop()
-        if globals.settings.slideshow_tab_only:
-            self.slideshow_images = self.show_games_ids[self.current_tab]
-        else:
-            self.slideshow_images = [game.id for game in globals.games.values()]
+        if self.slideshow_images == []:
+            if globals.settings.slideshow_tab_only:
+                # Copy to new list so shuffling doesn't reorder the tab itself
+                self.slideshow_images = list(self.show_games_ids[self.current_tab])
+            elif not globals.settings.slideshow_tab_only:
+                self.slideshow_images = [game.id for game in globals.games.values()]
+            # substract 1 from len since lists are zero based
+            self.slideshow_image_count = len(self.slideshow_images) - 1
+
+        # Shuffle the list instead of using a random index so the same image never shows more than once.
         if not self.shuffled and globals.settings.slideshow_random_order:
             random.shuffle(self.slideshow_images)
             self.shuffled = True
 
-        # substract 1 from len since lists are zero based
-        self.slideshow_image_count = len(self.slideshow_images) - 1
-        # default is -1 so first sequential image is at index 0
-        self.slideshow_image_index = min(self.slideshow_image_index, self.slideshow_image_count)
-        # store time slideshow was started
-        now = time.monotonic()
-        # self.slideshow_time_prev defaults to 0 so the first image shows immediately.
-        if (self.slideshow_prev_time == 0 or (now - self.slideshow_prev_time) > globals.settings.slideshow_interval):
-            self.slideshow_prev_time = now
-            if self.slideshow_image_index < self.slideshow_image_count:
-                self.slideshow_image_index += 1
-            else:
-                self.slideshow_image_index = 0
-            # Loop just in case there's two or more consecutive entries in the list without an image
-            # and somehow they still slip through some times
-            while globals.games[self.slideshow_images[self.slideshow_image_index]].image.error:
-                self.slideshow_image_index += 1
-                if self.slideshow_image_index > self.slideshow_image_count:
-                    self.slideshow_image_index = 0
-        self.draw_slideshow_image(self.slideshow_images[self.slideshow_image_index])
+        if self.slideshow_images:
+            # default is -1 so first image is at index 0
+            self.slideshow_image_index = min(self.slideshow_image_index, self.slideshow_image_count)
+            now = time.monotonic()
+            # self.slideshow_prev_time defaults to 0 so the first image shows immediately.
+            first = self.slideshow_prev_time == 0
+            if first or (now - self.slideshow_prev_time) > globals.settings.slideshow_interval:
+                # Interval expired, step forward unless a manual step was requested
+                self.slideshow_pending = self.slideshow_pending or +1
+            if self.slideshow_pending:
+                # Skips images that failed to load, slideshow_neighbor() also guards against all of them failing
+                idx = self.slideshow_neighbor(self.slideshow_pending)
+                if idx is not None:
+                    image = globals.games[self.slideshow_images[idx]].image
+                    # Only switch once the new image is loaded and uploaded to the GPU, otherwise keep
+                    # showing the current one and try again next frame to avoid a blank frame between images.
+                    if first or (image.loaded and image.applied):
+                        self.slideshow_image_index = idx
+                        self.slideshow_prev_time = now
+                        self.slideshow_pending = 0
+
+            if self.slideshow_image_index >= 0:
+                self.draw_slideshow_image(self.slideshow_images[self.slideshow_image_index], self.slideshow_image_index)
+
+            # Keep neighbouring images loaded so navigating to previous or next image is instant.
+            # Touching texture_id queues the load and marks the image as showing, so it doesn't get unloaded.
+            for direction in (+1, -1):
+                idx = self.slideshow_neighbor(direction)
+                if idx is not None:
+                    _ = globals.games[self.slideshow_images[idx]].image.texture_id
+
+        if imgui.is_key_pressed(glfw.KEY_RIGHT, repeat=True):
+            self.slideshow_navigate(+1)
+        if imgui.is_key_pressed(glfw.KEY_LEFT, repeat=True):
+            self.slideshow_navigate(-1)
         if imgui.is_key_pressed(glfw.KEY_ESCAPE):
-            self.shuffled = False
             imgui.close_current_popup()
+# FC: Would reset the order if slideshow is terminated before the full list has been shown            
+            self.shuffled = False
+            self.slideshow_images = []
+            self.slideshow_pending = 0
             self.slideshow_prev_time = 0
-            globals.settings.slideshow_start_playing = False
-            async_thread.run(db.update_settings("slideshow_start_playing"))
+            self.slideshow_image_index = -1
+            globals.settings.slideshow_is_playing = False
+            async_thread.run(db.update_settings("slideshow_is_playing"))
+# FC: Idle Timer (currently unused)
 #            self.idle_timer = idletimer.IdleTimer(timeout_seconds=900, on_idle_callback=self.slideshow_callback)
-#            self.idle_timer = idletimer.IdleTimer(timeout_seconds=60, on_idle_callback=self.slideshow_callback)
 #            self.idle_timer.start()
 
     def draw_games_list(self):
@@ -4263,7 +4357,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                             self.draw_game_rating_widget(game)
                         case cols.score.index:
                             with imgui.begin_group():
-# FC: Display forum score in monospaced font
+# FC: Show either forum score or bayesion average, and the other in the tooltip. both in monospaced font
                                 imgui.push_font(imgui.fonts.mono)
                                 if globals.settings.weighted_score:
                                     imgui.text(f"{utils.bayesian_average(game.score, game.votes):.2f}")
@@ -4280,8 +4374,8 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                 imgui.same_line()
                 imgui.set_cursor_pos_y(imgui.get_cursor_pos_y() - imgui.style.frame_padding.y)
 # FC: Sticky Highlight tracker
-                highlight_tracker = (self.info_popup_game_id == game.id)
-                if game.selected or highlight_tracker:
+                tracker_highlight = (self.info_popup_game_id == game.id)
+                if game.selected or tracker_highlight:
                     imgui.push_alpha(0.5)
                     imgui.get_window_draw_list().add_rect_filled(
                         0, pos_y := imgui.get_cursor_screen_pos().y + 1,
@@ -4295,9 +4389,6 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                 self.handle_game_hitbox_events(game, drag_drop=True)
 
             imgui.end_table()
-# FC: Slideshow
-        if globals.settings.slideshow_start_playing:
-            self.draw_slideshow()
 
     def tick_list_columns(self):
         # Hack: get sort and column specs for list mode in grid and kanban mode
@@ -4399,7 +4490,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
         config = (side_indent, action_items, cluster_pad, bg_col, frame_height)
         return min_cell_width, min_expand_width, config
 
-    def draw_game_cell(self, game: Game, drag_drop: bool, draw_list, cell_width: float, expand: bool, img_height: float, config: tuple, highlight_tracker: bool = False, carousel_idx: int = None):
+    def draw_game_cell(self, game: Game, drag_drop: bool, draw_list, cell_width: float, expand: bool, img_height: float, config: tuple, tracker_highlight: bool = False, carousel_idx: int = None):
         (side_indent, action_items, cluster_pad, bg_col, frame_height) = config
         draw_list.channels_split(2)
         draw_list.channels_set_current(1)
@@ -4532,8 +4623,13 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
             imgui.same_line(spacing=cluster_pad)
             cluster = True
         if cols.score.enabled:
-            _cluster_text(cols.score.name, f"{game.score:.1f} ({game.votes})")
-            self.draw_hover_text(f"Weighted: {utils.bayesian_average(game.score, game.votes):.2f}", text=None)
+# FC: Show either forum score or bayesion average, and the other in the tooltip
+            if globals.settings.weighted_score:
+                _cluster_text(cols.score.name, f"{utils.bayesian_average(game.score, game.votes):.2f} ({game.votes})")
+                self.draw_hover_text(f"Weighted: {utils.bayesian_average(game.score, game.votes):.2f}", text=None)
+            else:
+                _cluster_text(cols.score.name, f"{game.score:.1f} ({game.votes})")
+                self.draw_hover_text(f"Forum score: {game.score:.1f}", text=None)
 # FC: Show dates in logical order: Added/Updated/Played
         if cols.added_on.enabled:
             _cluster_text(cols.added_on.name, game.added_on.display)
@@ -4590,7 +4686,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
             self.handle_game_hitbox_events(game, drag_drop=drag_drop, carousel_idx=carousel_idx)
             rect_min = imgui.get_item_rect_min()
             rect_max = imgui.get_item_rect_max()
-            if game.selected or highlight_tracker:
+            if game.selected or tracker_highlight:
                 imgui.push_alpha(0.5)
                 draw_list.add_rect_filled(
                     *rect_min, *rect_max, imgui.get_color_u32_rgba(*globals.settings.style_accent),
@@ -4632,14 +4728,11 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                 game = globals.games[id]
                 imgui.table_next_column()
 # FC: Sticky Highlight tracker
-                highlight_tracker = (self.info_popup_game_id == game.id)
-                self.draw_game_cell(game, True, draw_list, cell_width, expand, img_height, cell_config, highlight_tracker)
+                tracker_highlight = (self.info_popup_game_id == game.id)
+                self.draw_game_cell(game, True, draw_list, cell_width, expand, img_height, cell_config, tracker_highlight)
 
             imgui.end_table()
         imgui.pop_style_var()
-# FC: Slideshow
-        if globals.settings.slideshow_start_playing:
-            self.draw_slideshow()
 
     def draw_games_kanban(self):
         # Configure table
@@ -4650,10 +4743,11 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
         img_height = cell_width / globals.settings.cell_image_ratio
         cells_per_column = 1
 # FC: We're only going to draw columns for labels actually having games in the current tab
-        # so we need to know the game id's here already.
+        # so we need to know the game id's already here.
         # and to not do extra work, save label and counts in a temporary list
         labels_used = []
         tab_games_ids = self.show_games_ids[self.current_tab]
+# FC: Only count games in used labels
         for label in Label.instances:
             count = 0
             for id in tab_games_ids:
@@ -4661,7 +4755,6 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                     count += 1
             if count > 0:
                 labels_used.append((label, count))
-#        column_count = len(Label.instances) + 1
         column_count = len(labels_used) + 1
         avail = imgui.get_content_region_available_width()
         table_width = lambda: (padding * 2 + (cell_width + imgui.style.item_spacing.x) * cells_per_column + imgui.style.scrollbar_size) * column_count
@@ -4677,30 +4770,21 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
             outer_size_height=-imgui.get_frame_height_with_spacing()  # Bottombar
         ):
             # Setup columns
-#            not_labelled = len(Label.instances)
             not_labelled = len(labels_used)
-#            for label in Label.instances:
-#                imgui.table_setup_column(label.name, imgui.TABLE_COLUMN_WIDTH_STRETCH)
             for _, label in enumerate(labels_used):
                 imgui.table_setup_column(label[0].name, imgui.TABLE_COLUMN_WIDTH_STRETCH)
             imgui.table_setup_column("Not Labelled", imgui.TABLE_COLUMN_WIDTH_STRETCH)
-# FC: Moved higher up since we need to know the IDs to check for existing labels
-#            tab_games_ids = self.show_games_ids[self.current_tab]
 
             # Column headers
             imgui.table_setup_scroll_freeze(0, 1)  # Sticky column headers
             imgui.table_next_row(imgui.TABLE_ROW_HEADERS)
-# FC: Why do it twice?
-#            for label_i, label in enumerate(Label.instances):
-#                imgui.table_set_column_index(label_i)
-#                count = 0
-#                for id in tab_games_ids:
-#                    if label in globals.games[id].labels:
-#                        count += 1
-#                imgui.table_header(f"{label.name} ({count})")
+# FC: Loop through used labels instead of all labels in Kanban mode
             for label_i, label in enumerate(labels_used):
                 imgui.table_set_column_index(label_i)
+# FC: Use the label color for the Kanban column headers
+                imgui.push_style_color(imgui.COLOR_TEXT, *label[0].color[:3], 1.0)
                 imgui.table_header(f"{label[0].name} ({label[1]})")
+                imgui.pop_style_color()
             imgui.table_set_column_index(not_labelled)
             count = 0
             for id in tab_games_ids:
@@ -4709,12 +4793,11 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
             imgui.table_header(f"Not Labelled ({count})")
 
             # Loop cells
-# FC: Sticky Highlight tracker
+# FC: Sticky Tracker Highlight 
             # carousel_idx tracks the position in the kanban-ordered carousel list so we
             # can highlight each occurence if a game has more than one label.
             carousel_idx = 0
             info_popup_idx = None
-#            for label_i, label in (*enumerate(Label.instances), (not_labelled, None)):
             for label_i, label in (*enumerate(labels_used), (not_labelled, None)):
                 imgui.table_next_column()
                 imgui.begin_child(f"###game_kanban_{label_i}", height=-padding)
@@ -4728,11 +4811,11 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                             continue
                     elif label[0] not in game.labels:
                         continue
-# FC: Sticky Highlight tracker
+# FC: Sticky Tracker Highlight 
                     if (self.info_popup_game_id == game.id and info_popup_idx != carousel_idx):
                         info_popup_idx = carousel_idx
-                    highlight_tracker = (self.info_popup_game_id == game.id and info_popup_idx == carousel_idx)
-                    self.draw_game_cell(game, False, draw_list, cell_width, False, img_height, cell_config, highlight_tracker, carousel_idx)
+                    tracker_highlight = (self.info_popup_game_id == game.id and info_popup_idx == carousel_idx)
+                    self.draw_game_cell(game, False, draw_list, cell_width, False, img_height, cell_config, tracker_highlight, carousel_idx)
                     carousel_idx += 1
                     wrap -= 1
                     if wrap:
@@ -4746,9 +4829,6 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
 
             imgui.end_table()
         imgui.pop_style_var()
-# FC: Slideshow
-        if globals.settings.slideshow_start_playing:
-            self.draw_slideshow()
 
     def draw_bottombar(self):
         new_display_mode = None
@@ -4950,7 +5030,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                     if imgui.selectable(f"{icons.reload_alert} Full Refresh (current tab)", False)[0]:
                         tab_games = self.show_games_ids[self.current_tab]
                         games = list(filter(lambda g: g.id in tab_games, globals.games.values()))
-                        utils.start_refresh_task(api.refresh(*games, full=True, notifs=False, force_archived=True, force_completed=True), reset_bg_timers=False, notify_new_games=False)
+                        utils.start_refresh_task(api.refresh(*games, full=True), reset_bg_timers=False)
                     if not globals.settings.refresh_archived_games:
                         if imgui.selectable(f"{icons.reload_alert} Full Refresh (incl. archived)", False)[0]:
                             utils.start_refresh_task(api.refresh(full=True, force_archived=True))
@@ -4994,7 +5074,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
         imgui.begin_child("Settings")
 
         if draw_settings_section("Filter", collapsible=False):
-#            elapsed = self.idle_timer.elapsed() if not globals.settings.slideshow_start_playing else 0
+#            elapsed = self.idle_timer.elapsed() if not globals.settings.slideshow_is_playing else 0
 #            draw_settings_label(f'Elapsed idle time: {elapsed:3.0f} seconds')
             draw_settings_label(f"Total games count: {len(globals.games)}")
             imgui.text("")
@@ -5031,7 +5111,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                         if Label.instances:
                             flt.match = Label.instances[0]
                     case FilterMode.Rating.value:
-                        flt.match = 0
+                        flt.match = 0.0
                     case FilterMode.Score.value:
                         flt.match = 0.0
                     case FilterMode.Status.value:
@@ -5041,6 +5121,14 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                     case FilterMode.Type.value:
                         flt.match = Type[Type._member_names_[0]]
                 self.filters.append(flt)
+
+            if self.filters:
+                text_width = imgui.calc_text_size("Convert to Complex").x
+                buttons_offset = right_width - (2 * frame_height + text_width + imgui.style.item_spacing.x)
+                imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + buttons_offset)
+                if imgui.button("Convert to Complex", width=frame_height + text_width):
+                    self.add_box_text = str(utils.from_basic_filters(self.filters)) + " " + self.add_box_text
+                    self.filters.clear()
 
             text_width = imgui.calc_text_size("Invrt ").x
             buttons_offset = right_width - (2 * frame_height + text_width + imgui.style.item_spacing.x)
@@ -5518,7 +5606,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                 "Enable slideshow:",
                 "Creates a slideshow in-window of game banners in the current tab. Press ESC to stop.\nPlease be aware that this will use a fair amount of CPU cyles."
             )
-            draw_settings_checkbox("slideshow_start_playing")
+            draw_settings_checkbox("slideshow_is_playing")
 
             draw_settings_label(
                 "Cycle only current tab:",
@@ -5611,6 +5699,9 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
             draw_settings_label("Compact timeline:")
             draw_settings_checkbox("compact_timeline")
 
+            draw_settings_label("Single click opens folder:")
+            draw_settings_checkbox("single_click_folder")
+            
             draw_settings_label("Highlight tags:")
             draw_settings_checkbox("highlight_tags")
 
@@ -6042,7 +6133,7 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                         self.draw_hover_text(
                             "Only needed if a Steam install or a set of runners lives somewhere\n"
                             "unusual (eg Heroic, Lutris...). Steam's own libraries, including ones\n"
-                            "on other drives, arealready found on their own.\n"
+                            "on other drives, are already found on their own.\n"
                             "\n"
                             "Accepts either a Steam installation or a folder holding runners."
                         )
@@ -6409,9 +6500,6 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
             draw_settings_color("style_text_dim")
 
             draw_settings_label("Defaults:")
-# FC: Attempt to save current styles to .toml file
-            if imgui.button("Save", width=right_width):
-                globals.gui.save_styles_to_toml()
             if imgui.button("Restore", width=right_width):
                 set.style_corner_radius        = DefaultStyle.corner_radius
                 set.style_accent               = colors.hex_to_rgba_0_1(DefaultStyle.accent)
@@ -6430,6 +6518,16 @@ text_dim="{colors.rgba_0_1_to_hex(globals.settings.style_text_dim)}"
                     "style_text",
                     "style_text_dim",
                 ))
+
+# FC: Save current style to style.toml file
+            draw_settings_label("Save current:")
+            if imgui.button("Save", width=right_width):
+                globals.gui.save_styles_to_toml()
+
+# FC: Load saved style.toml file
+            draw_settings_label("Load last saved:")
+            if imgui.button("Load", width=right_width):
+                globals.gui.load_styles_from_toml()
 
             imgui.end_table()
             imgui.spacing()
@@ -6603,7 +6701,7 @@ class TrayIcon(QtWidgets.QSystemTrayIcon):
         self.watermark = QtGui.QAction(f"F95Checker {globals.version_name}")
         self.watermark.triggered.connect(lambda *_: self.main_gui.show())
 # FC: Tray Icon tooltip
-        self.setToolTip("F95Checker-Test")
+        self.setToolTip("F95Checker-Alt")
 
         self.next_refresh = QtGui.QAction("Next Refresh: N/A")
         self.next_refresh.setEnabled(False)

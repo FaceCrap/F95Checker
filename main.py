@@ -14,7 +14,7 @@ def main():
     if globals.os is not Os.Windows:
         # Faster eventloop, non essential so ignore errors
         try:
-            import uvloop
+            import uvloop # pyright: ignore[reportMissingImports]
             asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
         except Exception:
             pass
@@ -44,7 +44,7 @@ def main():
 def lock_singleton():
     from external import singleton
     try:
-        singleton.lock("F95Checker-Test")
+        singleton.lock("F95Checker-Alt")
         locked = True
     except RuntimeError:
         locked = False
@@ -52,7 +52,7 @@ def lock_singleton():
         yield locked
     finally:
         if locked:
-            singleton.release("F95Checker-Test")
+            singleton.release("F95Checker-Alt")
         else:
             try:
                 from urllib import request

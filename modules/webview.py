@@ -90,6 +90,12 @@ def config_qt_flags(debug: bool, software: bool):
     # helped out and might also prevent problems on other platforms
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join((
         "--no-sandbox",
+        # Opening a Qt menu fires OS accessibility events, which can cause Chromium
+        # to turn on web accessibility in the page. On pages with a constantly 
+        # animating element (f95zone's spinning footer icon) the accessibility tree
+        # then desyncs and Chromium kills the renderer, leaving a blank white page.
+        # Downside is that screenreaders no longer work on the integrated browser.
+        "--disable-renderer-accessibility",
         *(("--disable-gpu",) if software else ()),
         *((
             "--enable-logging",
@@ -283,21 +289,53 @@ def create(
         app.window.webview.channel.registerObject('rpcproxy', app.window.webview.rpcproxy)
         app.window.webview.page.setWebChannel(app.window.webview.channel)
         app.window.webview.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        def fetch_tabs():
+            try:
+                res = app.window.webview.rpcproxy.handle("GET", "/tabs", None)
+                if res.get("status") != 200:
+                    raise ValueError
+                return json.loads(base64.b64decode(res["body"]))
+            except Exception:
+                return None
+        def add_tab_actions(menu: QtWidgets.QMenu, tabs: list[dict], url: str):
+            font = menu.font()
+            font.setFamilies([icon_font, font.family()])  # Tab icons are MDI glyphs, fall back to the normal font for text
+            menu.setFont(font)
+            for tab in tabs:
+                action = QtGui.QAction(f"{tab['icon']}  {tab['name']}", menu)
+                action.triggered.connect(lambda _, tab_id=tab["id"]: app.window.webview.page.runJavaScript(f"addGame({url!r}, {tab_id});"))
+                menu.addAction(action)
+        def add_entry(menu: QtWidgets.QMenu, label: str, url: str):
+            # Submenu with the F95Checker tabs, or a plain entry if F95Checker can't be reached
+            if tabs := fetch_tabs():
+                add_tab_actions(menu.addMenu(icon, label), tabs, url)
+            else:
+                add = QtGui.QAction(icon, label, menu)
+                add.triggered.connect(lambda _: app.window.webview.page.runJavaScript(f"addGame({url!r});"))
+                menu.addAction(add)
         def custom_context_menu_requested(pos: QtCore.QPoint):
             menu = app.window.webview.createStandardContextMenu()
             data = app.window.webview.lastContextMenuRequest()
             if (url := data.linkUrl().url()):
                 if "f95zone.to/threads/" in url:
-                    add = QtGui.QAction(icon, "Add this link to F95Checker", menu)
-                    add.triggered.connect(lambda _: app.window.webview.page.runJavaScript(f"addGame({url!r});"))
-                    menu.addAction(add)
+                    add_entry(menu, "Add this link to F95Checker", url)
             elif "f95zone.to/threads/" in (url := app.window.webview.url().url()):
-                add = QtGui.QAction(icon, "Add this page to F95Checker", menu)
-                add.triggered.connect(lambda _: app.window.webview.page.runJavaScript(f"addGame({url!r});"))
-                menu.addAction(add)
+                add_entry(menu, "Add this page to F95Checker", url)
             menu.exec(app.window.webview.mapToGlobal(pos))
         app.window.webview.customContextMenuRequested.connect(custom_context_menu_requested)
-        app.window.controls.buttons.extension.clicked.connect(lambda _: app.window.webview.page.runJavaScript(f"addGame({app.window.webview.url().url()!r});"))
+        def show_tab_menu(_=None):
+            url = app.window.webview.url().url()
+            if "f95zone.to/threads/" not in url:
+                app.window.webview.page.runJavaScript("alert('This page is not an F95zone thread.');")
+                return
+            if not (tabs := fetch_tabs()):
+                app.window.webview.page.runJavaScript("alert('Could not connect to F95Checker!\\nIs it open and updated? Is RPC enabled?');")
+                return
+            menu = QtWidgets.QMenu(app.window)
+            add_tab_actions(menu, tabs, url)
+            button = app.window.controls.buttons.extension
+            menu.exec(button.mapToGlobal(QtCore.QPoint(0, button.height())))
+        app.window.controls.buttons.extension.clicked.connect(show_tab_menu)
     else:
         app.window.controls.buttons.extension.setVisible(False)
 
@@ -454,7 +492,7 @@ def cookies(url: str, title_search: str | None = None, *, cookies: dict[str, str
     app.exec()
 
 
-def css_redirect(url: str, css_selector: str = None, *, minimal=True, cookies: dict[str, str] = {}, cookies_domain: str = None, **kwargs):
+def xpath_css_redirect(url: str, xpath_expression: str = None, css_selector: str = None, *, minimal=True, cookies: dict[str, str] = {}, cookies_domain: str = None, **kwargs):
     if minimal:
         kwargs |= dict(
             buttons=False,
@@ -470,63 +508,37 @@ def css_redirect(url: str, css_selector: str = None, *, minimal=True, cookies: d
     def url_changed(new: QtCore.QUrl):
         if new.host() != url.host():
             app.pipe.put(new.url())
-            nonlocal css_selector
-            if css_selector:
+            nonlocal xpath_expression, css_selector
+            if xpath_expression or css_selector:
+                xpath_expression = None
                 css_selector = None
                 app.window.webview.loadProgress.disconnect(load_progress)
     app.window.webview.urlChanged.connect(url_changed)
-    if css_selector:
+    if xpath_expression or css_selector:
+        if xpath_expression:
+            if index_match := re.search(r"\[(\d+)\]$", xpath_expression):
+                xpath_index = int(index_match.group(1)) - 1
+                xpath_expression = xpath_expression[:index_match.start()]
+            else:
+                xpath_index = 0
         def load_progress(_):
-            app.window.webview.page.runJavaScript(f"""
-                redirectClickElement = document.querySelector({css_selector!r});
-                if (redirectClickElement) {{
-                    redirectClickElement.click();
-                }}
-            """)
-        app.window.webview.loadProgress.connect(load_progress)
-    app.window.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint, True)
-    app.window.webview.setUrl(url)
-    app.window.show()
-    app.exec()
-
-
-def xpath_redirect(url: str, xpath_expression: str = None, *, minimal=True, cookies: dict[str, str] = {}, cookies_domain: str = None, **kwargs):
-    if minimal:
-        kwargs |= dict(
-            buttons=False,
-            extension=False,
-            private=True,
-        )
-    app = create(**kwargs)
-    url = QtCore.QUrl(url)
-    if cookies and cookies_domain:
-        cookies_domain = QtCore.QUrl("https://" + cookies_domain)
-        for key, value in cookies.items():
-            app.window.webview.cookieStore.setCookie(QtNetwork.QNetworkCookie(QtCore.QByteArray(key.encode()), QtCore.QByteArray(value.encode())), cookies_domain)
-    def url_changed(new: QtCore.QUrl):
-        if new.host() != url.host():
-            app.pipe.put(new.url())
-            nonlocal xpath_expression
             if xpath_expression:
-                xpath_expression = None
-                app.window.webview.loadProgress.disconnect(load_progress)
-    app.window.webview.urlChanged.connect(url_changed)
-    if xpath_expression:
-        if index_match := re.search(r"\[(\d+)\]$", xpath_expression):
-            xpath_index = int(index_match.group(1)) - 1
-            xpath_expression = xpath_expression[:index_match.start()]
-        else:
-            xpath_index = 0
-        def load_progress(_):
-            app.window.webview.page.runJavaScript(f"""
-                redirectClickElements = document.evaluate({xpath_expression!r}, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
-                if (redirectClickElements) {{
-                    redirectClickElement = redirectClickElements.snapshotItem({xpath_index})
+                app.window.webview.page.runJavaScript(f"""
+                    redirectClickElements = document.evaluate({xpath_expression!r}, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+                    if (redirectClickElements) {{
+                        redirectClickElement = redirectClickElements.snapshotItem({xpath_index})
+                        if (redirectClickElement) {{
+                            redirectClickElement.click();
+                        }}
+                    }}
+                """)
+            if css_selector:
+                app.window.webview.page.runJavaScript(f"""
+                    redirectClickElement = document.querySelector({css_selector!r});
                     if (redirectClickElement) {{
                         redirectClickElement.click();
                     }}
-                }}
-            """)
+                """)
         app.window.webview.loadProgress.connect(load_progress)
     app.window.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint, True)
     app.window.webview.setUrl(url)

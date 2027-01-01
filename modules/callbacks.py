@@ -8,7 +8,6 @@ import psutil
 import re
 import shlex
 import stat
-import string
 import subprocess
 import tempfile
 import time
@@ -25,6 +24,7 @@ from common.structs import (
     Os,
     SearchResult,
     Status,
+    Tab,
     ThreadMatch,
     TimelineEventType,
 )
@@ -232,10 +232,14 @@ async def _launch_exe(executable: str, wrapper: str = ""):
             exe_path = pathlib.Path(globals.settings.default_exe_dir.get(globals.os)) / exe_path
         exe = str(exe_path)
         cwd = exe_path.parent
-        with exe_path.open("rb") as f:
-            magic = f.read(8)
-            is_windows_exe = magic.startswith((b"MZ", b"ZM", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"))  # .exe and .msi
-            is_unix_exe = magic.startswith((b"#!", b"\x7FELF"))  # Shebang and ELF
+        if exe_path.is_file():
+            with exe_path.open("rb") as f:
+                magic = f.read(8)
+                is_windows_exe = magic.startswith((b"MZ", b"ZM", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"))  # .exe and .msi
+                is_unix_exe = magic.startswith((b"#!", b"\x7FELF"))  # Shebang and ELF
+        else:
+            is_windows_exe = False
+            is_unix_exe = False
 
     # Always give precedence to wrappers (if any), since they might open the file/uri/folder in some user-defined way, do no custom handling in this case
     if wrapper:
@@ -677,8 +681,10 @@ def clipboard_paste():
     return str(glfw.get_clipboard_string(globals.gui.window) or b"", encoding="utf-8")
 
 
-def redirect_masked_link(masked_url: str, copy=False):
-    host = (re.search(r"/masked/(.*?)/", masked_url) or ("", ""))[1]
+def redirect_xpath_masked_link(thread_url: str, xpath_expr: str, copy=False):
+    host = (re.search(r"['\"]https?://(.*?)/['\"]", xpath_expr) or ("", ""))[1]
+    xpath_post = "//*[contains(@class,'message-threadStarterPost')][1]"
+    xpath_expr = xpath_post + xpath_expr  # Parser only looks inside main post element
     if not copy and globals.settings.browser.integrated:
         size = (1269, 969)
     else:
@@ -687,7 +693,7 @@ def redirect_masked_link(masked_url: str, copy=False):
         if not await api.assert_login():
             return
         with await webview.start(
-            "css_redirect", masked_url, "a.host_link",
+            "xpath_css_redirect", thread_url, xpath_expr, ".f95dl-continue",
             title=f"Unmask link{f' for {host}' if host else ''}",
             size=size,
             pipe=True,
@@ -716,7 +722,7 @@ def redirect_xpath_link(thread_url: str, xpath_expr: str, copy=False):
         if not await api.assert_login():
             return
         with await webview.start(
-            "xpath_redirect", thread_url, xpath_expr,
+            "xpath_css_redirect", thread_url, xpath_expr,
             title=f"Retrieve link{f' for {host}' if host else ''}",
             size=size,
             pipe=True,
@@ -803,7 +809,9 @@ async def add_games(*threads: list[ThreadMatch | SearchResult], force_summary=Fa
                 continue
             done.append(thread.id)
             if thread.id in globals.games:
-                dupes.append(globals.games[thread.id].name)
+                dupe = globals.games[thread.id]
+                dupe_tab = (dupe.tab.name or "New Tab") if dupe.tab else Tab.first_tab_label()[2:]
+                dupes.append(f"{dupe.name} (in tab: {dupe_tab})")
                 continue
             await db.create_game(thread)
             await db.load_games(thread.id)
@@ -828,21 +836,15 @@ async def add_games(*threads: list[ThreadMatch | SearchResult], force_summary=Fa
                     (f"and " if added_count > 0 and dupe_count > 0 else "") +
                     ("Duplicate " if dupe_count > 0 else "") +
                     "game" + ("s" if added_count > 1 or dupe_count > 1 else ""),
-                (
 # FC: Remove the hint to refresh since that now happens automatically 
-                   (f"{added_count} new game{' has' if added_count == 1 else 's have'} been added to your library.")
-                   if added_count > 0 else ""
-                ) +
-                ("\n\n" if dupe_count > 0 and added_count > 0 else "") +
-                (
-                    f"{dupe_count} duplicate game{' has' if dupe_count == 1 else 's have'} not been re-added."
-                    if dupe_count > 0 else ""
-                ),
+                    (f"{added_count} new game{' has' if added_count == 1 else 's have'} been added to your library." if added_count > 0 else "") +
+                    ("\n\n" if dupe_count > 0 and added_count > 0 else "") +
+                    (f"{dupe_count} duplicate game{' has' if dupe_count == 1 else 's have'} not been re-added." if dupe_count > 0 else ""),
                 MsgBox.warn if dupe_count > 0 else MsgBox.info,
 # FC: Replace threadnames with actual game names
-                more=(("Added:\n - " + "\n - ".join(game.name for game in games)) if added_count > 0 else "") +
+                more=("Added:\n - " + "\n - ".join(game.name for game in games) if added_count > 0 else "") +
                      ("\n\n" if dupe_count > 0 and added_count > 0 else "") +
-                     (("Duplicates:\n - " + "\n - ".join(dupes)) if dupe_count > 0 else "")
+                     ("Duplicates:\n - " + "\n - ".join(dupes) if dupe_count > 0 else "")
             )
         globals.gui.recalculate_ids = True
     count = len(threads)

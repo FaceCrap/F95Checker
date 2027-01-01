@@ -259,7 +259,7 @@ class FilePicker:
                 item = self.items[self.current]
                 is_dir, is_file = (item.is_dir, item.is_file)
 # FC: Open folders with single click instead of double click
-                if imgui.is_item_hovered() and imgui.is_mouse_clicked() and is_dir:
+                if imgui.is_item_hovered() and (imgui.is_mouse_clicked() if globals.settings.single_click_folder else imgui.is_mouse_double_clicked()) and is_dir:
                     self.goto(item.path)
                 elif imgui.is_item_hovered() and imgui.is_mouse_double_clicked() and is_file and (not self.dir_picker):
                     self.selected = str(item.path)

@@ -5,6 +5,7 @@ import re
 import shlex
 import shutil
 import sys
+import threading
 
 from common.structs import (
     Browser,
@@ -43,7 +44,7 @@ def _():
     if sys.platform.startswith("win"):
         os = Os.Windows
 # FC: Use non-default appdata folder
-        data_path = "AppData/Roaming/f95checker-Test"
+        data_path = "AppData/Roaming/f95checker-Alt"
     elif sys.platform.startswith("linux"):
         os = Os.Linux
         if (home / ".f95checker").exists() and not (home / ".config/f95checker").exists():
@@ -206,6 +207,7 @@ refresh_task: Future = None
 games: dict[int, Game] = None
 cookies: dict[str, str] = None
 popup_stack: list[Popup] = []
+popup_stack_lock = threading.RLock()
 api_errors: dict[str, set[int]] = {}
 missing_threads: set[int] = set()
 updates: dict[int, OldGame] = {}

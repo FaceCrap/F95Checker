@@ -117,11 +117,32 @@ def start():
                                     "icon": g.tab.icon if g.tab else Tab.first_tab_label()[0],
                                     "color": colors.rgba_0_1_to_hex(g.tab.color) if g.tab and g.tab.color else "#FD5555",
 # FC: Show Updated icon in browser
-                                    "update": icons.star_circle if g.updated else None,
-                                    "updclr": "#FFFF00",
+#                                    "update": icons.star_circle if g.updated else None,
+#                                    "updclr": "#FFFF00",
                                     "notes": g.notes,
                                 }
                                 for g in globals.games.values()
+                            ])
+                            return
+# FC: Show existing tabs in extension dropdown
+                        case "/tabs":
+                            first_label = Tab.first_tab_label()
+                            self.send_json(200, [
+                                {
+                                    "id": -1,  # -1 means the first tab (Default / New), i.e. no tab
+                                    "icon": first_label[0],
+                                    "name": first_label[2:],
+                                    "color": "#FD5555",
+                                },
+                                *(
+                                    {
+                                        "id": t.id,
+                                        "icon": t.icon,
+                                        "name": t.name or "New Tab",
+                                        "color": colors.rgba_0_1_to_hex(t.color) if t.color else "#FD5555",
+                                    }
+                                    for t in Tab.instances
+                                ),
                             ])
                             return
                         case "/settings":
@@ -154,13 +175,29 @@ def start():
                         case "/window/refresh_styles":
                             globals.gui.load_styles_from_toml()
                         case "/games/add":
-                            urls = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                            if isinstance(body, dict):
+                                # New format: {"urls": [...], "tab": <tab id or -1/null for first tab>}
+                                urls = body.get("urls") or []
+                                tab_id = body.get("tab")
+                            else:
+                                # Legacy format: plain list of urls
+                                urls = body
+                                tab_id = None
+                            tab = Tab.get(tab_id) if tab_id not in (None, -1) else None
                             if matches := utils.extract_thread_matches("\n".join(urls)):
                                 if not globals.settings.ext_background_add:
                                     globals.gui.show()
                                 async def _add_game():
                                     await asyncio.sleep(0.1)
+                                    # Only games that are actually new get moved, duplicates stay where they are
+                                    new_ids = [m.id for m in matches if m.id not in globals.games]
                                     await callbacks.add_games(*matches)
+                                    if tab:
+                                        for game_id in new_ids:
+                                            if game := globals.games.get(game_id):
+                                                game.tab = tab
+                                        globals.gui.recalculate_ids = True
                                 async_thread.run(_add_game())
                         case _:
                             self.send_resp(404)
